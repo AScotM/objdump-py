@@ -18,7 +18,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-VERSION = "3.1.0"
+VERSION = "4.0.0"
 
 
 class ToolError(RuntimeError):
@@ -902,6 +902,169 @@ def detailed_json_report(elf):
         "timeline": binary_timeline(elf),
     }
 
+
+
+DYNAMIC_NAMES = {0: "NULL", 1: "NEEDED", 2: "PLTRELSZ", 3: "PLTGOT", 4: "HASH", 5: "STRTAB", 6: "SYMTAB", 7: "RELA", 8: "RELASZ", 9: "RELAENT", 10: "STRSZ", 11: "SYMENT", 14: "SONAME", 15: "RPATH", 17: "REL", 18: "RELSZ", 19: "RELENT", 22: "TEXTREL", 23: "JMPREL", 24: "BIND_NOW", 29: "RUNPATH", 30: "FLAGS", 0x6ffffffb: "FLAGS_1", 0x6ffffff0: "VERSYM", 0x6ffffffc: "VERDEF", 0x6ffffffe: "VERNEED"}
+
+
+def elf_validation(elf):
+    findings = []
+    def add(severity, location, message):
+        findings.append({"severity": severity, "location": location, "message": message})
+    h = elf.header
+    expected_header = 52 if elf.bits == 32 else 64
+    if h["ehsize"] != expected_header:
+        add("warning", "header", f"Unexpected ELF header size {h['ehsize']} (expected {expected_header})")
+    if h["version"] != 1:
+        add("error", "header", "Unexpected ELF version")
+    if h["entry"] and h["type"] in ("EXEC", "DYN"):
+        executable = [seg for seg in elf.segments if seg["type"] == "LOAD" and "X" in seg["flags"] and seg["virtual_address"] <= h["entry"] < seg["virtual_address"] + seg["memory_size"]]
+        if not executable:
+            add("warning", "entry", "Entry point does not fall within an executable LOAD segment")
+    for seg in elf.segments:
+        loc = f"segment[{seg['index']}]"
+        if seg["offset"] + seg["file_size"] > elf.size:
+            add("error", loc, "File-backed segment extends past end of file")
+        if seg["file_size"] > seg["memory_size"] and seg["type"] == "LOAD":
+            add("error", loc, "LOAD segment file size exceeds memory size")
+        align = seg["alignment"]
+        if align > 1 and align & (align - 1):
+            add("warning", loc, "Segment alignment is not a power of two")
+        if seg["type"] == "LOAD" and align > 1 and seg["offset"] % align != seg["virtual_address"] % align:
+            add("warning", loc, "LOAD segment file and virtual addresses are incongruent")
+    for section in elf.sections:
+        loc = f"section[{section['index']}]"
+        align = section["alignment"]
+        if align > 1 and align & (align - 1):
+            add("warning", loc, "Section alignment is not a power of two")
+        if section["type_id"] in (2, 11, 4, 9) and not section["entry_size"]:
+            add("error", loc, "Table section has zero entry size")
+        if section["type_id"] in (2, 11) and section["link"] >= len(elf.sections):
+            add("error", loc, "Symbol table string-table index is invalid")
+    return {"file": str(elf.path), "errors": sum(x["severity"] == "error" for x in findings), "warnings": sum(x["severity"] == "warning" for x in findings), "findings": findings}
+
+
+def dynamic_strings(elf):
+    entries = []
+    for section in elf.sections:
+        if section["type_id"] != 6 or section["link"] >= len(elf.sections):
+            continue
+        strings = elf.section_data(elf.sections[section["link"]])
+        raw = elf.section_data(section)
+        fmt = "iI" if elf.bits == 32 else "qQ"
+        stride = struct.calcsize(elf.endian + fmt)
+        for offset in range(0, len(raw) - stride + 1, stride):
+            tag, value = struct.unpack_from(elf.endian + fmt, raw, offset)
+            if tag == 0:
+                break
+            if tag not in (1, 14, 15, 29):
+                continue
+            if value >= len(strings):
+                entries.append({"tag": DYNAMIC_NAMES.get(tag, str(tag)), "value": None, "error": "string offset out of bounds"})
+                continue
+            end = strings.find(b"\0", value)
+            if end < 0:
+                end = len(strings)
+            entries.append({"tag": DYNAMIC_NAMES.get(tag, str(tag)), "value": strings[value:end].decode("utf-8", "replace")})
+    return entries
+
+
+def relocation_details(elf, limit=10000):
+    output = []
+    for section in elf.sections:
+        if section["type_id"] not in (4, 9):
+            continue
+        rela = section["type_id"] == 4
+        if elf.bits == 64:
+            fmt = "QQq" if rela else "QQ"
+        else:
+            fmt = "IIi" if rela else "II"
+        size = struct.calcsize(elf.endian + fmt)
+        raw = elf.section_data(section)
+        stride = section["entry_size"]
+        if stride < size:
+            continue
+        for offset in range(0, len(raw) - size + 1, stride):
+            if len(output) >= limit:
+                return output
+            values = struct.unpack_from(elf.endian + fmt, raw, offset)
+            addr, info = values[:2]
+            symbol = info >> (32 if elf.bits == 64 else 8)
+            kind = info & (0xffffffff if elf.bits == 64 else 0xff)
+            output.append({"section": section["name"], "offset": hex(addr), "symbol_index": symbol, "relocation_type": kind, "addend": values[2] if rela else None})
+    return output
+
+
+def symbol_versions(elf, limit=100000):
+    result = []
+    for section in elf.sections:
+        if section["type_id"] != 0x6fffffff:
+            continue
+        raw = elf.section_data(section)
+        for offset in range(0, len(raw) - 1, 2):
+            if len(result) >= limit:
+                return result
+            value = struct.unpack_from(elf.endian + "H", raw, offset)[0]
+            result.append({"symbol_index": offset // 2, "version_index": value & 0x7fff, "hidden": bool(value & 0x8000)})
+    return result
+
+
+def gnu_properties(elf):
+    result = []
+    for note in parse_elf_notes(elf):
+        if note["owner"] == "GNU" and note["type"] == 5:
+            result.append({"section": note["section"], "description_size": note["description_size"], "raw_prefix": note["description_hex"], "interpretation": "GNU property note; raw descriptor requires architecture-aware decoding"})
+    return result
+
+
+def hardening_extended(elf):
+    security = elf.security()
+    strings = dynamic_strings(elf)
+    rpath = [x["value"] for x in strings if x["tag"] == "RPATH"]
+    runpath = [x["value"] for x in strings if x["tag"] == "RUNPATH"]
+    dynamic = elf.dynamic()
+    tags = {x["tag"] for x in dynamic}
+    flags = [x["value"] for x in dynamic if x["tag"] == 30]
+    flags1 = [x["value"] for x in dynamic if x["tag"] == 0x6ffffffb]
+    return {"hardening": security, "rpath": rpath, "runpath": runpath, "text_relocations": 22 in tags or any(x & 4 for x in flags), "bind_now": 24 in tags or any(x & 8 for x in flags) or any(x & 1 for x in flags1), "gnu_properties": gnu_properties(elf), "notes": ["Missing stack-canary symbol does not prove stack protector absence", "ELF hardening indicators are not runtime security guarantees"]}
+
+
+def forensic_snapshot(elf):
+    return {"schema_version": 1, "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(), "identity": elf.overview(), "validation": elf_validation(elf), "sections": elf.section_profiles(), "dynamic_strings": dynamic_strings(elf), "symbol_versions": symbol_versions(elf), "relocations": relocation_details(elf), "hardening": hardening_extended(elf), "notes": parse_elf_notes(elf)}
+
+
+def compare_snapshots(left, right):
+    changes = []
+    for key in ("identity", "validation", "sections", "dynamic_strings", "symbol_versions", "relocations", "hardening", "notes"):
+        if left.get(key) != right.get(key):
+            changes.append(key)
+    first = left.get("identity", {})
+    second = right.get("identity", {})
+    return {"changed": bool(changes), "changed_components": changes, "sha256_before": first.get("sha256"), "sha256_after": second.get("sha256"), "size_before": first.get("size"), "size_after": second.get("size")}
+
+
+def scan_directory(root, settings, limit=1000, recursive=False):
+    root = Path(root).expanduser().resolve(strict=True)
+    if not root.is_dir():
+        raise ToolError("Scan target is not a directory")
+    results = []
+    iterator = root.rglob("*") if recursive else root.iterdir()
+    for path in iterator:
+        if len(results) >= limit:
+            break
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            with path.open("rb") as stream:
+                if stream.read(4) != b"\x7fELF":
+                    continue
+            elf = ELF(path, settings)
+            results.append({"file": str(path), "sha256": hashlib.sha256(elf.data).hexdigest(), "machine": elf.header["machine"], "type": elf.header["type"], "hardening": elf.security(), "validation": elf_validation(elf)})
+        except (ToolError, OSError, ValueError, struct.error) as error:
+            results.append({"file": str(path), "error": str(error)})
+    return {"directory": str(root), "files": len(results), "results": results}
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="objdump-py v3: ELF disassembly and binary forensics")
     parser.add_argument("--version", action="version", version=f"objdump-py {VERSION}")
@@ -948,6 +1111,24 @@ def build_parser():
     target("architecture", "Inspect architecture metadata")
     target("histogram", "Inspect file byte frequency distribution")
     target("timeline", "Inspect filesystem metadata and timestamps")
+    target("validate", "Validate ELF structural invariants")
+    target("relocation-details", "Decode individual relocation entries")
+    target("symbol-versions", "Inspect GNU symbol version indexes")
+    target("gnu-properties", "Inspect GNU property notes")
+    target("hardening", "Extended binary hardening indicators")
+    target("dynamic-strings", "Decode dynamic linker path and dependency strings")
+    target("snapshot", "Produce forensic baseline JSON")
+    scan = sub.add_parser("scan", help="Inventory ELF files in a directory")
+    scan.add_argument("directory")
+    scan.add_argument("--recursive", action="store_true")
+    scan.add_argument("--limit", type=int, default=1000)
+    scan.add_argument("--output")
+    scan.add_argument("--json", action="store_true")
+    diff = sub.add_parser("snapshot-compare", help="Compare two forensic JSON snapshots")
+    diff.add_argument("first")
+    diff.add_argument("second")
+    diff.add_argument("--output")
+    diff.add_argument("--json", action="store_true")
     strings = target("strings", "Extract printable strings from binary")
     strings.add_argument("--minimum", type=int, default=6)
     strings.add_argument("--maximum", type=int, default=256)
@@ -1013,9 +1194,35 @@ def main(argv=None):
         right = ELF(args.second, settings)
         write_result(compare_elf_files(left, right), args)
         return 0
+    if command == "scan":
+        if args.limit < 1:
+            parser.error("--limit must be positive")
+        write_result(scan_directory(args.directory, settings, args.limit, args.recursive), args)
+        return 0
+    if command == "snapshot-compare":
+        with open(args.first, encoding="utf-8") as stream:
+            left = json.load(stream)
+        with open(args.second, encoding="utf-8") as stream:
+            right = json.load(stream)
+        write_result(compare_snapshots(left, right), args)
+        return 0
     elf = ELF(args.file, settings)
     if command == "report":
         result = detailed_json_report(elf) if args.json else (render_report(elf, renderer, "summary", args.top) if args.detail == "summary" else build_extended_report(elf, renderer, args.top))
+    elif command == "validate":
+        result = elf_validation(elf)
+    elif command == "relocation-details":
+        result = {"file": str(elf.path), "relocations": relocation_details(elf)}
+    elif command == "symbol-versions":
+        result = {"file": str(elf.path), "versions": symbol_versions(elf)}
+    elif command == "gnu-properties":
+        result = {"file": str(elf.path), "properties": gnu_properties(elf)}
+    elif command == "hardening":
+        result = hardening_extended(elf)
+    elif command == "dynamic-strings":
+        result = {"file": str(elf.path), "entries": dynamic_strings(elf)}
+    elif command == "snapshot":
+        result = forensic_snapshot(elf)
     elif command == "security":
         result = elf.security()
     elif command == "headers":
